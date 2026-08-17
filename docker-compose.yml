@@ -1,0 +1,15 @@
+services:
+  ad-network:
+    build: .
+    container_name: advortex-ad-network
+    restart: always
+    ports:
+      - "4000:4000"
+    environment:
+      - PORT=4000
+      - NODE_ENV=production
+    volumes:
+      - ad-data:/app/data
+
+volumes:
+  ad-data:
