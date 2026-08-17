@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { execute } from '@/lib/db';
+import { getAuthUserFromRequest } from '@/lib/auth';
 import crypto from 'crypto';
 import Stripe from 'stripe';
 
@@ -10,8 +11,10 @@ const stripe = stripeSecret ? new Stripe(stripeSecret) : null;
 
 export async function POST(req: NextRequest) {
   try {
+    const authSession = getAuthUserFromRequest(req);
     const body = await req.json();
-    const { advertiser_id = 'adv-01', amount } = body;
+    const advertiser_id = authSession?.userId || body.advertiser_id || 'adv-01';
+    const amount = body.amount;
     const depositAmount = parseFloat(amount);
 
     if (isNaN(depositAmount) || depositAmount < 10) {
@@ -57,11 +60,11 @@ export async function POST(req: NextRequest) {
 
     // 2. Sandbox / Instant Local Mode (When Stripe key is not configured in .env)
     const txId = 'tx-stripe-' + crypto.randomBytes(6).toString('hex');
-    db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(depositAmount, advertiser_id);
-    db.prepare(`
+    await execute('UPDATE users SET balance = balance + ? WHERE id = ?', [depositAmount, advertiser_id]);
+    await execute(`
       INSERT INTO transactions (id, user_id, type, amount, description)
       VALUES (?, ?, 'deposit', ?, ?)
-    `).run(txId, advertiser_id, depositAmount, `Stripe Card Deposit (Sandbox) - $${depositAmount.toFixed(2)}`);
+    `, [txId, advertiser_id, depositAmount, `Stripe Card Deposit (Sandbox) - $${depositAmount.toFixed(2)}`]);
 
     return NextResponse.json({
       mode: 'sandbox',

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { queryOne, execute } from '@/lib/db';
 import crypto from 'crypto';
 
 export const dynamic = 'force-dynamic';
@@ -17,18 +17,12 @@ export async function GET(req: NextRequest) {
     }
 
     // 1. Fetch creative destination URL
-    const creative = db.prepare(`
+    const creative = await queryOne(`
       SELECT cr.*, c.pricing_model, c.bid_amount, c.advertiser_id 
       FROM creatives cr
       JOIN campaigns c ON cr.campaign_id = c.id
       WHERE cr.id = ? AND c.id = ?
-    `).get(crId, campId) as {
-      id: string;
-      destination_url: string;
-      pricing_model: 'CPM' | 'CPC';
-      bid_amount: number;
-      advertiser_id: string;
-    } | undefined;
+    `, [crId, campId]);
 
     if (!creative) {
       return NextResponse.json({ error: 'Creative or campaign not found' }, { status: 404 });
@@ -38,28 +32,25 @@ export async function GET(req: NextRequest) {
     let publisherId = 'pub-01';
     let revShare = 0.70;
     if (zoneId) {
-      const zone = db.prepare('SELECT publisher_id, rev_share FROM zones WHERE id = ?').get(zoneId) as {
-        publisher_id: string;
-        rev_share: number;
-      } | undefined;
+      const zone = await queryOne('SELECT publisher_id, rev_share FROM zones WHERE id = ?', [zoneId]);
       if (zone) {
         publisherId = zone.publisher_id;
-        revShare = zone.rev_share;
+        revShare = Number(zone.rev_share || 0.70);
       }
     }
 
     let clickCost = 0;
     let pubRevenue = 0;
 
-    // 3. If campaign is CPC, charge the advertiser on click!
+    // 3. If campaign is CPC, charge the advertiser on click
     if (creative.pricing_model === 'CPC') {
-      clickCost = creative.bid_amount;
+      clickCost = Number(creative.bid_amount || 0.35);
       pubRevenue = clickCost * revShare;
 
       // Update balances
-      db.prepare('UPDATE users SET balance = MAX(0, balance - ?) WHERE id = ?').run(clickCost, creative.advertiser_id);
-      db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(pubRevenue, publisherId);
-      db.prepare('UPDATE campaigns SET spent = spent + ? WHERE id = ?').run(clickCost, campId);
+      await execute('UPDATE users SET balance = CASE WHEN balance >= ? THEN balance - ? ELSE 0 END WHERE id = ?', [clickCost, clickCost, creative.advertiser_id]);
+      await execute('UPDATE users SET balance = balance + ? WHERE id = ?', [pubRevenue, publisherId]);
+      await execute('UPDATE campaigns SET spent = spent + ? WHERE id = ?', [clickCost, campId]);
     }
 
     // 4. Log the click record
@@ -67,11 +58,11 @@ export async function GET(req: NextRequest) {
     const ip = req.headers.get('x-forwarded-for') || '127.0.0.1';
     const userAgent = req.headers.get('user-agent') || 'Browser';
 
-    db.prepare(`
+    await execute(`
       INSERT INTO clicks (
         id, impression_id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id, cost, publisher_revenue, ip, user_agent
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       clickId,
       impId,
       zoneId || 'unknown',
@@ -83,7 +74,7 @@ export async function GET(req: NextRequest) {
       pubRevenue,
       ip,
       userAgent
-    );
+    ]);
 
     // 5. Safe redirect
     const targetUrl = creative.destination_url.startsWith('http') 

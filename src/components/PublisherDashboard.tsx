@@ -79,7 +79,7 @@ export default function PublisherDashboard({ onRefreshWallet }: PublisherProps) 
   const fetchData = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/publisher?publisher_id=pub-01');
+      const res = await fetch('/api/publisher');
       const json = await res.json();
       setData(json);
       if (json.websites && json.websites.length > 0 && !newZoneData.website_id) {
@@ -104,7 +104,6 @@ export default function PublisherDashboard({ onRefreshWallet }: PublisherProps) 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'add_website',
-          publisher_id: 'pub-01',
           domain: newSiteDomain,
           category: newSiteCategory,
         })
@@ -125,7 +124,6 @@ export default function PublisherDashboard({ onRefreshWallet }: PublisherProps) 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'create_zone',
-          publisher_id: 'pub-01',
           website_id: newZoneData.website_id,
           name: newZoneData.name || `${newZoneData.format} Placement`,
           format: newZoneData.format,
@@ -155,7 +153,6 @@ export default function PublisherDashboard({ onRefreshWallet }: PublisherProps) 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'request_payout',
-          publisher_id: 'pub-01',
           amount: payoutAmount,
         })
       });

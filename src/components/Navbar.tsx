@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import { 
   BarChart3, 
   Layers, 
@@ -9,7 +9,12 @@ import {
   Wallet, 
   Plus, 
   Zap,
-  Globe
+  User,
+  LogOut,
+  ChevronDown,
+  LogIn,
+  UserPlus,
+  RefreshCw
 } from 'lucide-react';
 
 interface NavbarProps {
@@ -17,6 +22,10 @@ interface NavbarProps {
   setActiveTab: (tab: 'advertiser' | 'publisher' | 'admin' | 'playground') => void;
   walletBalance: number;
   onOpenTopup: () => void;
+  currentUser: any | null;
+  onOpenAuthModal: (mode: 'login' | 'register') => void;
+  onLogout: () => void;
+  onSwitchDemo: (role: 'advertiser' | 'publisher' | 'admin') => void;
 }
 
 export default function Navbar({
@@ -24,7 +33,26 @@ export default function Navbar({
   setActiveTab,
   walletBalance,
   onOpenTopup,
+  currentUser,
+  onOpenAuthModal,
+  onLogout,
+  onSwitchDemo,
 }: NavbarProps) {
+  const [isProfileDropdownOpen, setIsProfileDropdownOpen] = useState(false);
+
+  const getRoleBadge = (role: string) => {
+    switch (role) {
+      case 'advertiser':
+        return <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30">Advertiser</span>;
+      case 'publisher':
+        return <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">Publisher</span>;
+      case 'admin':
+        return <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-400 border border-purple-500/30">Admin</span>;
+      default:
+        return null;
+    }
+  };
+
   return (
     <header className="sticky top-0 z-50 border-b border-slate-800 bg-slate-950/90 backdrop-blur-md text-white">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
@@ -99,22 +127,136 @@ export default function Navbar({
 
         {/* Right Wallet & Actions */}
         <div className="flex items-center gap-3">
+          {/* Balance Widget */}
           <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-xl">
             <Wallet className="h-4 w-4 text-emerald-400" />
             <div className="text-right">
-              <div className="text-[10px] text-slate-400 font-semibold uppercase leading-none">Advertiser Balance</div>
+              <div className="text-[10px] text-slate-400 font-semibold uppercase leading-none">
+                {currentUser?.role === 'publisher' ? 'Publisher Balance' : 'Advertiser Balance'}
+              </div>
               <div className="text-sm font-bold text-white leading-tight">
                 ${walletBalance.toFixed(2)}
               </div>
             </div>
-            <button
-              onClick={onOpenTopup}
-              title="Deposit Funds"
-              className="ml-1 p-1 rounded-md bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500 hover:text-white transition-all"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
+            {currentUser?.role !== 'publisher' && (
+              <button
+                onClick={onOpenTopup}
+                title="Deposit Funds"
+                className="ml-1 p-1 rounded-md bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500 hover:text-white transition-all"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
+
+          {/* User Account / Auth Dropdown */}
+          {currentUser ? (
+            <div className="relative">
+              <button
+                onClick={() => setIsProfileDropdownOpen(!isProfileDropdownOpen)}
+                className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 px-3 py-1.5 rounded-xl transition"
+              >
+                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-orange-500 to-indigo-600 flex items-center justify-center text-xs font-bold text-white uppercase">
+                  {currentUser.name ? currentUser.name[0] : 'U'}
+                </div>
+                <div className="hidden lg:block text-left">
+                  <div className="text-xs font-bold text-white leading-tight flex items-center gap-1.5">
+                    {currentUser.name}
+                  </div>
+                  <div className="text-[10px] text-slate-400 leading-none">
+                    {currentUser.email}
+                  </div>
+                </div>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 ml-0.5" />
+              </button>
+
+              {/* Profile Dropdown Menu */}
+              {isProfileDropdownOpen && (
+                <div 
+                  className="absolute right-0 mt-2 w-64 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-2 z-50 animate-fadeIn"
+                  onMouseLeave={() => setIsProfileDropdownOpen(false)}
+                >
+                  <div className="p-3 border-b border-slate-800 mb-2">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs font-bold text-white truncate max-w-[140px]">{currentUser.name}</span>
+                      {getRoleBadge(currentUser.role)}
+                    </div>
+                    <span className="text-[11px] text-slate-400 block truncate">{currentUser.email}</span>
+                    {currentUser.company && (
+                      <span className="text-[10px] text-orange-400 font-medium mt-1 block">{currentUser.company}</span>
+                    )}
+                  </div>
+
+                  <div className="px-2 py-1 text-[10px] uppercase font-bold text-slate-500">
+                    Switch Active Demo Role
+                  </div>
+
+                  <div className="space-y-1 mb-2">
+                    <button
+                      onClick={() => {
+                        onSwitchDemo('advertiser');
+                        setIsProfileDropdownOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white flex items-center gap-2 transition"
+                    >
+                      <BarChart3 className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Switch to Demo Advertiser</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        onSwitchDemo('publisher');
+                        setIsProfileDropdownOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white flex items-center gap-2 transition"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Switch to Demo Publisher</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        onSwitchDemo('admin');
+                        setIsProfileDropdownOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white flex items-center gap-2 transition"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-purple-400" />
+                      <span>Switch to Demo Admin</span>
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-800 pt-1">
+                    <button
+                      onClick={() => {
+                        setIsProfileDropdownOpen(false);
+                        onLogout();
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg text-xs font-semibold text-rose-400 hover:bg-rose-500/10 flex items-center gap-2 transition"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => onOpenAuthModal('login')}
+                className="px-3 py-1.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white flex items-center gap-1.5 transition"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In</span>
+              </button>
+              <button
+                onClick={() => onOpenAuthModal('register')}
+                className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-orange-500 to-amber-600 hover:from-orange-400 hover:to-amber-500 text-xs font-bold text-white flex items-center gap-1.5 shadow-md shadow-orange-500/20 transition"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Register</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

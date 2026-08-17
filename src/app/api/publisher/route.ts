@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { query, queryOne, execute } from '@/lib/db';
+import { getAuthUserFromRequest } from '@/lib/auth';
 import crypto from 'crypto';
 
 export const dynamic = 'force-dynamic';
@@ -7,25 +8,26 @@ export const dynamic = 'force-dynamic';
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
-    const publisherId = searchParams.get('publisher_id') || 'pub-01';
+    const authSession = getAuthUserFromRequest(req);
+    const publisherId = authSession?.userId || searchParams.get('publisher_id') || 'pub-01';
 
     // 1. User & balance
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(publisherId) as {
-      id: string;
-      name: string;
-      email: string;
-      balance: number;
-    } | undefined;
+    let user = await queryOne('SELECT id, name, email, role, balance, company FROM users WHERE id = ?', [publisherId]);
 
     if (!user) {
-      return NextResponse.json({ error: 'Publisher not found' }, { status: 404 });
+      user = await queryOne("SELECT id, name, email, role, balance, company FROM users WHERE role = 'publisher' LIMIT 1");
+      if (!user) {
+        return NextResponse.json({ error: 'Publisher not found' }, { status: 404 });
+      }
     }
 
+    const activePublisherId = user.id;
+
     // 2. Websites
-    const websites = db.prepare('SELECT * FROM websites WHERE publisher_id = ? ORDER BY created_at DESC').all(publisherId);
+    const websites = await query('SELECT * FROM websites WHERE publisher_id = ? ORDER BY created_at DESC', [activePublisherId]);
 
     // 3. Zones with real-time stats
-    const zones = db.prepare(`
+    const zones = await query(`
       SELECT 
         z.*, 
         w.domain as website_domain,
@@ -37,21 +39,29 @@ export async function GET(req: NextRequest) {
       LEFT JOIN websites w ON z.website_id = w.id
       WHERE z.publisher_id = ?
       ORDER BY z.created_at DESC
-    `).all(publisherId) as any[];
+    `, [activePublisherId]);
 
     // Calculate eCPM for each zone
-    const enrichedZones = zones.map((zone) => {
+    const enrichedZones = zones.map((zone: any) => {
       const rev = Number(zone.total_revenue || 0);
-      const ecpm = zone.total_impressions > 0 
-        ? ((rev / zone.total_impressions) * 1000).toFixed(2)
-        : (zone.floor_price * 1.5).toFixed(2);
+      const totalImp = Number(zone.total_impressions || 0);
+      const totalClk = Number(zone.total_clicks || 0);
+      const floor = Number(zone.floor_price || 0.25);
+
+      const ecpm = totalImp > 0 
+        ? ((rev / totalImp) * 1000).toFixed(2)
+        : (floor * 1.5).toFixed(2);
       
-      const ctr = zone.total_impressions > 0
-        ? ((zone.total_clicks / zone.total_impressions) * 100).toFixed(2)
+      const ctr = totalImp > 0
+        ? ((totalClk / totalImp) * 100).toFixed(2)
         : '0.00';
 
       return {
         ...zone,
+        floor_price: floor,
+        rev_share: Number(zone.rev_share || 0.7),
+        total_impressions: totalImp,
+        total_clicks: totalClk,
         total_revenue: rev.toFixed(2),
         ecpm: `$${ecpm}`,
         ctr: `${ctr}%`,
@@ -59,7 +69,7 @@ export async function GET(req: NextRequest) {
     });
 
     // 4. Overall publisher metrics
-    const stats = db.prepare(`
+    const statsRow = await queryOne(`
       SELECT 
         COUNT(DISTINCT i.id) as total_impressions,
         COUNT(DISTINCT cl.id) as total_clicks,
@@ -68,18 +78,25 @@ export async function GET(req: NextRequest) {
       LEFT JOIN impressions i ON i.zone_id = z.id
       LEFT JOIN clicks cl ON cl.zone_id = z.id
       WHERE z.publisher_id = ?
-    `).get(publisherId) as any;
+    `, [activePublisherId]);
 
-    const overallEcpm = stats.total_impressions > 0
-      ? (((stats.total_earnings || 0) / stats.total_impressions) * 1000).toFixed(2)
+    const totalImp = Number(statsRow?.total_impressions || 0);
+    const totalClk = Number(statsRow?.total_clicks || 0);
+    const totalEarnings = Number(statsRow?.total_earnings || 0);
+
+    const overallEcpm = totalImp > 0
+      ? ((totalEarnings / totalImp) * 1000).toFixed(2)
       : '1.20';
 
     return NextResponse.json({
-      user,
+      user: {
+        ...user,
+        balance: Number(user.balance || 0),
+      },
       stats: {
-        total_impressions: stats.total_impressions || 0,
-        total_clicks: stats.total_clicks || 0,
-        total_earnings: Number((stats.total_earnings || 0).toFixed(2)),
+        total_impressions: totalImp,
+        total_clicks: totalClk,
+        total_earnings: Number(totalEarnings.toFixed(2)),
         average_ecpm: `$${overallEcpm}`,
       },
       websites,
@@ -93,21 +110,24 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const authSession = getAuthUserFromRequest(req);
     const body = await req.json();
     const { action } = body;
 
+    const activePublisherId = authSession?.userId || body.publisher_id || 'pub-01';
+
     // Action 1: Add Website
     if (action === 'add_website') {
-      const { publisher_id = 'pub-01', domain, category = 'tech' } = body;
+      const { domain, category = 'tech' } = body;
       if (!domain) {
         return NextResponse.json({ error: 'Domain is required' }, { status: 400 });
       }
 
       const websiteId = 'web-' + crypto.randomBytes(6).toString('hex');
-      db.prepare(`
+      await execute(`
         INSERT INTO websites (id, publisher_id, domain, category, status)
         VALUES (?, ?, ?, ?, 'active')
-      `).run(websiteId, publisher_id, domain.replace(/^https?:\/\//, '').replace(/\/$/, ''), category);
+      `, [websiteId, activePublisherId, domain.replace(/^https?:\/\//, '').replace(/\/$/, ''), category]);
 
       return NextResponse.json({ success: true, website_id: websiteId, message: 'Website added successfully' });
     }
@@ -115,7 +135,6 @@ export async function POST(req: NextRequest) {
     // Action 2: Add Ad Zone
     if (action === 'create_zone') {
       const {
-        publisher_id = 'pub-01',
         website_id,
         name,
         format = 'banner_300x250',
@@ -127,10 +146,10 @@ export async function POST(req: NextRequest) {
       }
 
       const zoneId = 'zone-' + crypto.randomBytes(6).toString('hex');
-      db.prepare(`
+      await execute(`
         INSERT INTO zones (id, publisher_id, website_id, name, format, floor_price, rev_share, status)
         VALUES (?, ?, ?, ?, ?, ?, 0.70, 'active')
-      `).run(zoneId, publisher_id, website_id, name, format, parseFloat(floor_price));
+      `, [zoneId, activePublisherId, website_id, name, format, parseFloat(floor_price)]);
 
       return NextResponse.json({
         success: true,
@@ -141,19 +160,21 @@ export async function POST(req: NextRequest) {
 
     // Action 3: Request Payout
     if (action === 'request_payout') {
-      const { publisher_id = 'pub-01', amount } = body;
+      const { amount } = body;
       const parsedAmount = parseFloat(amount);
 
-      const user = db.prepare('SELECT balance FROM users WHERE id = ?').get(publisher_id) as { balance: number };
-      if (!user || user.balance < parsedAmount || parsedAmount < 20) {
+      const user = await queryOne('SELECT balance FROM users WHERE id = ?', [activePublisherId]);
+      const currentBalance = Number(user?.balance || 0);
+
+      if (!user || currentBalance < parsedAmount || parsedAmount < 20) {
         return NextResponse.json({ error: 'Insufficient balance or minimum payout is $20.00' }, { status: 400 });
       }
 
-      db.prepare('UPDATE users SET balance = balance - ? WHERE id = ?').run(parsedAmount, publisher_id);
-      db.prepare(`
+      await execute('UPDATE users SET balance = balance - ? WHERE id = ?', [parsedAmount, activePublisherId]);
+      await execute(`
         INSERT INTO transactions (id, user_id, type, amount, description)
         VALUES (?, ?, 'payout', ?, ?)
-      `).run('tx-' + crypto.randomBytes(6).toString('hex'), publisher_id, parsedAmount, 'Publisher Payout via Wire/Crypto');
+      `, ['tx-' + crypto.randomBytes(6).toString('hex'), activePublisherId, parsedAmount, 'Publisher Payout via Wire/Crypto']);
 
       return NextResponse.json({ success: true, message: `Payout request of $${parsedAmount.toFixed(2)} processed!` });
     }

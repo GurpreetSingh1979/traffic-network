@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { execute } from '@/lib/db';
+import { getAuthUserFromRequest } from '@/lib/auth';
 import crypto from 'crypto';
 
 export const dynamic = 'force-dynamic';
@@ -13,18 +14,19 @@ const CRYPTO_WALLETS = {
 
 export async function POST(req: NextRequest) {
   try {
+    const authSession = getAuthUserFromRequest(req);
     const body = await req.json();
-    const { advertiser_id = 'adv-01', amount, currency = 'USDT_TRC20', action } = body;
+    const advertiser_id = authSession?.userId || body.advertiser_id || 'adv-01';
+    const { amount, currency = 'USDT_TRC20', action } = body;
     const depositAmount = parseFloat(amount);
 
     if (action === 'confirm_deposit') {
-      // Simulate or process on-chain confirmation
       const txId = 'tx-crypto-' + crypto.randomBytes(6).toString('hex');
-      db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(depositAmount, advertiser_id);
-      db.prepare(`
+      await execute('UPDATE users SET balance = balance + ? WHERE id = ?', [depositAmount, advertiser_id]);
+      await execute(`
         INSERT INTO transactions (id, user_id, type, amount, description)
         VALUES (?, ?, 'deposit', ?, ?)
-      `).run(txId, advertiser_id, depositAmount, `Crypto Deposit (${currency}) - $${depositAmount.toFixed(2)}`);
+      `, [txId, advertiser_id, depositAmount, `Crypto Deposit (${currency}) - $${depositAmount.toFixed(2)}`]);
 
       return NextResponse.json({
         success: true,

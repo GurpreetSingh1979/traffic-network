@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { query, queryOne, execute } from '@/lib/db';
 import crypto from 'crypto';
 
 export const dynamic = 'force-dynamic';
@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     // 1. Overall network metrics
-    const stats = db.prepare(`
+    const stats = await queryOne(`
       SELECT 
         (SELECT COUNT(*) FROM impressions) as total_impressions,
         (SELECT COUNT(*) FROM clicks) as total_clicks,
@@ -18,10 +18,10 @@ export async function GET() {
         (SELECT COUNT(*) FROM zones WHERE status = 'active') as active_zones,
         (SELECT COUNT(*) FROM users WHERE role = 'advertiser') as total_advertisers,
         (SELECT COUNT(*) FROM users WHERE role = 'publisher') as total_publishers
-    `).get() as any;
+    `);
 
     // 2. Recent live impressions stream (last 20)
-    const recentActivity = db.prepare(`
+    const recentActivity = await query(`
       SELECT 
         i.id, i.created_at, i.cost, i.publisher_revenue, i.platform_fee,
         i.country, i.device, i.os,
@@ -37,28 +37,28 @@ export async function GET() {
       JOIN users u_pub ON i.publisher_id = u_pub.id
       ORDER BY i.created_at DESC
       LIMIT 20
-    `).all();
+    `);
 
     // 3. Creatives queue
-    const creatives = db.prepare(`
+    const creatives = await query(`
       SELECT cr.*, c.name as campaign_name, u.name as advertiser_name
       FROM creatives cr
       JOIN campaigns c ON cr.campaign_id = c.id
       JOIN users u ON c.advertiser_id = u.id
       ORDER BY cr.created_at DESC
-    `).all();
+    `);
 
     return NextResponse.json({
       stats: {
-        total_impressions: stats.total_impressions,
-        total_clicks: stats.total_clicks,
-        total_gross_spend: Number((stats.total_gross_spend || 0).toFixed(2)),
-        total_publisher_payouts: Number((stats.total_publisher_payouts || 0).toFixed(2)),
-        platform_profit: Number((stats.platform_profit || 0).toFixed(2)),
-        active_campaigns: stats.active_campaigns,
-        active_zones: stats.active_zones,
-        total_advertisers: stats.total_advertisers,
-        total_publishers: stats.total_publishers,
+        total_impressions: Number(stats?.total_impressions || 0),
+        total_clicks: Number(stats?.total_clicks || 0),
+        total_gross_spend: Number(Number(stats?.total_gross_spend || 0).toFixed(2)),
+        total_publisher_payouts: Number(Number(stats?.total_publisher_payouts || 0).toFixed(2)),
+        platform_profit: Number(Number(stats?.platform_profit || 0).toFixed(2)),
+        active_campaigns: Number(stats?.active_campaigns || 0),
+        active_zones: Number(stats?.active_zones || 0),
+        total_advertisers: Number(stats?.total_advertisers || 0),
+        total_publishers: Number(stats?.total_publishers || 0),
       },
       recent_activity: recentActivity,
       creatives,
@@ -81,14 +81,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Invalid moderation payload' }, { status: 400 });
       }
 
-      db.prepare('UPDATE creatives SET status = ? WHERE id = ?').run(status, creative_id);
+      await execute('UPDATE creatives SET status = ? WHERE id = ?', [status, creative_id]);
       return NextResponse.json({ success: true, message: `Creative marked as ${status}` });
     }
 
     // Action 2: Traffic Generator Simulator (Simulates 25 ad requests)
     if (action === 'simulate_traffic') {
       const { count = 25 } = body;
-      const zones = db.prepare('SELECT id FROM zones WHERE status = "active"').all() as { id: string }[];
+      const zones = await query("SELECT id FROM zones WHERE status = 'active'") as { id: string }[];
       const countries = ['US', 'CA', 'GB', 'DE', 'AU', 'IN', 'FR', 'JP', 'BR'];
       const devices = ['desktop', 'mobile', 'tablet'];
       const oss = ['windows', 'macos', 'android', 'ios'];
@@ -105,27 +105,27 @@ export async function POST(req: NextRequest) {
         const randomOs = oss[Math.floor(Math.random() * oss.length)];
 
         // Find campaign
-        const camp = db.prepare(`
+        const camp = await queryOne(`
           SELECT c.*, cr.id as creative_id, z.publisher_id, z.rev_share
           FROM campaigns c
           JOIN creatives cr ON cr.campaign_id = c.id
           JOIN zones z ON z.id = ?
           WHERE c.status = 'active' AND cr.status = 'approved' AND cr.format = z.format
           LIMIT 1
-        `).get(randomZone.id) as any;
+        `, [randomZone.id]);
 
         if (camp) {
-          const cost = camp.bid_amount / 1000;
-          const pubRev = cost * (camp.rev_share || 0.70);
+          const cost = Number(camp.bid_amount || 1.5) / 1000;
+          const pubRev = cost * Number(camp.rev_share || 0.70);
           const platFee = cost - pubRev;
           const impId = 'imp-sim-' + crypto.randomBytes(6).toString('hex');
 
-          db.prepare(`
+          await execute(`
             INSERT INTO impressions (
               id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id,
               cost, publisher_revenue, platform_fee, country, device, os, browser
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
+          `, [
             impId,
             randomZone.id,
             camp.id,
@@ -139,22 +139,22 @@ export async function POST(req: NextRequest) {
             randomDevice,
             randomOs,
             'Chrome'
-          );
+          ]);
 
           // Update balances
-          db.prepare('UPDATE users SET balance = MAX(0, balance - ?) WHERE id = ?').run(cost, camp.advertiser_id);
-          db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(pubRev, camp.publisher_id);
-          db.prepare('UPDATE campaigns SET spent = spent + ? WHERE id = ?').run(cost, camp.id);
+          await execute('UPDATE users SET balance = CASE WHEN balance >= ? THEN balance - ? ELSE 0 END WHERE id = ?', [cost, cost, camp.advertiser_id]);
+          await execute('UPDATE users SET balance = balance + ? WHERE id = ?', [pubRev, camp.publisher_id]);
+          await execute('UPDATE campaigns SET spent = spent + ? WHERE id = ?', [cost, camp.id]);
 
           // 15% random click rate
           if (Math.random() < 0.15) {
-            const clkCost = camp.pricing_model === 'CPC' ? camp.bid_amount : 0;
+            const clkCost = camp.pricing_model === 'CPC' ? Number(camp.bid_amount || 0.35) : 0;
             const clkPubRev = clkCost * 0.70;
-            db.prepare(`
+            await execute(`
               INSERT INTO clicks (
                 id, impression_id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id, cost, publisher_revenue, ip, user_agent
               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
+            `, [
               'clk-sim-' + crypto.randomBytes(6).toString('hex'),
               impId,
               randomZone.id,
@@ -166,7 +166,7 @@ export async function POST(req: NextRequest) {
               clkPubRev,
               `192.168.${Math.floor(Math.random() * 255)}.${Math.floor(Math.random() * 255)}`,
               'Mozilla/5.0 Simulator'
-            );
+            ]);
           }
 
           simulatedCount++;

@@ -1,35 +1,72 @@
-import Database from 'better-sqlite3';
+import { Pool, PoolConfig } from 'pg';
 import path from 'path';
 
-const dbPath = path.join(process.cwd(), 'traffic_network.db');
+// Check if PostgreSQL / Supabase database URL is configured
+const databaseUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.SUPABASE_DB_URL;
 
-// Declare singleton in global scope for Next.js hot-reloading
 declare global {
   // eslint-disable-next-line no-var
-  var _adVortexDb: Database.Database | undefined;
+  var _pgPool: Pool | undefined;
+  // eslint-disable-next-line no-var
+  var _sqliteDb: any | undefined;
 }
 
-function getDatabase(): Database.Database {
-  if (!global._adVortexDb) {
+// ----------------------------------------------------------------------------
+// PostgreSQL / Supabase Engine
+// ----------------------------------------------------------------------------
+function getPostgresPool(): Pool {
+  if (!global._pgPool) {
+    const config: PoolConfig = {
+      connectionString: databaseUrl,
+      ssl: databaseUrl?.includes('localhost') || databaseUrl?.includes('127.0.0.1')
+        ? false
+        : { rejectUnauthorized: false }, // Required for Supabase / Neon / AWS RDS cloud instances
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    };
+
+    global._pgPool = new Pool(config);
+
+    global._pgPool.on('error', (err) => {
+      console.error('Unexpected error on idle PostgreSQL client', err);
+    });
+  }
+
+  return global._pgPool;
+}
+
+// ----------------------------------------------------------------------------
+// SQLite Local Fallback Engine
+// ----------------------------------------------------------------------------
+function getSqliteDb(): any {
+  if (!global._sqliteDb) {
+    // Dynamic import better-sqlite3 to avoid loading binary if in pure Postgres mode
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const Database = require('better-sqlite3');
+    const dbPath = path.join(process.cwd(), 'traffic_network.db');
     const db = new Database(dbPath, { timeout: 7000 });
-    
-    // Set busy timeout and WAL mode
+
     try {
       db.pragma('busy_timeout = 5000');
       db.pragma('journal_mode = WAL');
     } catch (e) {
-      // Ignore if already set in concurrent worker
+      // Ignore WAL pragma error in concurrent workers
     }
 
-    // Initialize tables
+    // Initialize tables if needed
     db.exec(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL DEFAULT '',
         role TEXT NOT NULL CHECK(role IN ('advertiser', 'publisher', 'admin')),
         balance REAL DEFAULT 0,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        company TEXT,
+        api_key TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
       );
 
       CREATE TABLE IF NOT EXISTS websites (
@@ -38,6 +75,8 @@ function getDatabase(): Database.Database {
         domain TEXT NOT NULL,
         category TEXT DEFAULT 'general',
         status TEXT DEFAULT 'active',
+        verification_token TEXT,
+        verified INTEGER DEFAULT 1,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(publisher_id) REFERENCES users(id)
       );
@@ -126,27 +165,29 @@ function getDatabase(): Database.Database {
         user_id TEXT NOT NULL,
         type TEXT NOT NULL CHECK(type IN ('deposit', 'spend', 'payout', 'earning')),
         amount REAL NOT NULL,
+        status TEXT DEFAULT 'completed',
+        payment_method TEXT DEFAULT 'card',
+        tx_hash TEXT,
         description TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       );
     `);
 
-    // Seed default data if database is empty
+    // Check if default user exists, if not seed initial data
     const userCount = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number };
-
     if (userCount.count === 0) {
-      // 1. Users
+      // Default bcrypt hash for password 'password123'
+      const defaultHash = '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi';
+
       const insertUser = db.prepare(`
-        INSERT INTO users (id, name, email, role, balance) VALUES (?, ?, ?, ?, ?)
+        INSERT INTO users (id, name, email, password_hash, role, balance, company) VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
+      insertUser.run('adv-01', 'Apex Media Group (Advertiser)', 'advertiser@apexmedia.com', defaultHash, 'advertiser', 450.00, 'Apex Media LLC');
+      insertUser.run('adv-02', 'CyberGuard VPN', 'marketing@cyberguard.io', defaultHash, 'advertiser', 320.00, 'CyberGuard Tech');
+      insertUser.run('pub-01', 'ViralStreams & Tech Blog (Publisher)', 'owner@viralstreams.net', defaultHash, 'publisher', 184.60, 'ViralStreams Media');
+      insertUser.run('pub-02', 'GameZone Central', 'contact@gamezonecentral.com', defaultHash, 'publisher', 95.20, 'GameZone Interactive');
+      insertUser.run('adm-01', 'Global Network Administrator', 'admin@advortex.io', defaultHash, 'admin', 0.00, 'AdVortex Inc.');
 
-      insertUser.run('adv-01', 'Apex Media Group (Advertiser)', 'advertiser@apexmedia.com', 'advertiser', 450.00);
-      insertUser.run('adv-02', 'CyberGuard VPN', 'marketing@cyberguard.io', 'advertiser', 320.00);
-      insertUser.run('pub-01', 'ViralStreams & Tech Blog (Publisher)', 'owner@viralstreams.net', 'publisher', 184.60);
-      insertUser.run('pub-02', 'GameZone Central', 'contact@gamezonecentral.com', 'publisher', 95.20);
-      insertUser.run('adm-01', 'Global Network Administrator', 'admin@advortex.io', 'admin', 0.00);
-
-      // 2. Websites
       const insertWebsite = db.prepare(`
         INSERT INTO websites (id, publisher_id, domain, category, status) VALUES (?, ?, ?, ?, ?)
       `);
@@ -154,7 +195,6 @@ function getDatabase(): Database.Database {
       insertWebsite.run('web-02', 'pub-01', 'techreviewhub.org', 'tech', 'active');
       insertWebsite.run('web-03', 'pub-02', 'gamezonecentral.com', 'gaming', 'active');
 
-      // 3. Zones
       const insertZone = db.prepare(`
         INSERT INTO zones (id, publisher_id, website_id, name, format, floor_price, rev_share, status) 
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -166,7 +206,6 @@ function getDatabase(): Database.Database {
       insertZone.run('zone-popunder', 'pub-01', 'web-01', 'Desktop & Mobile Popunder', 'popunder', 1.00, 0.75, 'active');
       insertZone.run('zone-native', 'pub-01', 'web-02', 'In-Feed Native Recommendation', 'native', 0.35, 0.70, 'active');
 
-      // 4. Campaigns
       const insertCampaign = db.prepare(`
         INSERT INTO campaigns (id, advertiser_id, name, pricing_model, bid_amount, daily_budget, total_budget, spent, status, target_countries, target_devices, target_os, target_categories)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -220,189 +259,100 @@ function getDatabase(): Database.Database {
         JSON.stringify(['tech', 'general'])
       );
 
-      // 5. Creatives
       const insertCreative = db.prepare(`
         INSERT INTO creatives (id, campaign_id, title, format, image_url, destination_url, headline, body_text, status)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
-      // Creatives for CyberGuard VPN
-      insertCreative.run(
-        'cr-01',
-        'camp-01',
-        'CyberGuard 300x250 Shield Banner',
-        'banner_300x250',
-        'https://images.unsplash.com/photo-1563986768609-322da13575f3?w=600&auto=format&fit=crop&q=80',
-        'https://cyberguard.io/special-deal?ref=advortex',
-        'Protect Your Privacy Online - 82% Off Today',
-        'Military-grade encryption, ultra-fast speeds, zero logs.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-02',
-        'camp-01',
-        'CyberGuard 728x90 Header Banner',
-        'banner_728x90',
-        'https://images.unsplash.com/photo-1550751827-4bd374c3f58b?w=900&auto=format&fit=crop&q=80',
-        'https://cyberguard.io/leaderboard-promo?ref=advortex',
-        'Secure 10 Devices with 1 Subscription',
-        'Unlimited bandwidth and global servers in 94 countries.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-03',
-        'camp-01',
-        'CyberGuard 160x600 Tower Banner',
-        'banner_160x600',
-        'https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=400&auto=format&fit=crop&q=80',
-        'https://cyberguard.io/skyscraper-promo?ref=advortex',
-        'Browse Without Limits',
-        'Bypass Geo-restrictions with Ultra Fast VPN.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-04',
-        'camp-01',
-        'CyberGuard Popunder Page',
-        'popunder',
-        '',
-        'https://cyberguard.io/landing/vpn-deal?ref=advortex_pop',
-        'Exclusive Flash Deal: Get 3 Months Free',
-        'Don’t browse unprotected.',
-        'approved'
-      );
-
-      // Creatives for Mythic Heroes
-      insertCreative.run(
-        'cr-05',
-        'camp-02',
-        'Mythic Heroes 300x250 Battle Banner',
-        'banner_300x250',
-        'https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=600&auto=format&fit=crop&q=80',
-        'https://mythicheroesgame.com/play-now?aff=advortex',
-        'Play Free In Your Browser - No Download Required',
-        'Build your army, conquer dragons, and dominate the realm.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-06',
-        'camp-02',
-        'Mythic Heroes 728x90 Leaderboard',
-        'banner_728x90',
-        'https://images.unsplash.com/photo-1542751371-adc38448a05e?w=900&auto=format&fit=crop&q=80',
-        'https://mythicheroesgame.com/play-now?aff=advortex',
-        'Join Over 5,000,000 Online Players Today',
-        'Claim 50 Free Summons in Epic Fantasy RPG.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-07',
-        'camp-02',
-        'Mythic Heroes Native Widget',
-        'native',
-        'https://images.unsplash.com/photo-1511512578047-dfb367046420?w=600&auto=format&fit=crop&q=80',
-        'https://mythicheroesgame.com/native?aff=advortex',
-        'Gamers are losing their minds over this new RPG fantasy world',
-        'Free to play directly in your web browser with stunning graphics.',
-        'approved'
-      );
-
-      // Creatives for PulseTrade
-      insertCreative.run(
-        'cr-08',
-        'camp-03',
-        'PulseTrade 300x250 Crypto Banner',
-        'banner_300x250',
-        'https://images.unsplash.com/photo-1621416894569-0f39ed31d247?w=600&auto=format&fit=crop&q=80',
-        'https://pulsetrade.io/signup?bonus=advortex100',
-        'Trade Crypto with 0% Maker Fees',
-        'Instant deposit, ultra-low latency execution, $100 welcome bonus.',
-        'approved'
-      );
-
-      insertCreative.run(
-        'cr-09',
-        'camp-03',
-        'PulseTrade 300x100 Mobile Banner',
-        'banner_300x100',
-        'https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=600&auto=format&fit=crop&q=80',
-        'https://pulsetrade.io/mobile?bonus=advortex100',
-        'Zero-fee Crypto Trading App',
-        'Download PulseTrade mobile app today.',
-        'approved'
-      );
-
-      // 6. Seed sample impressions & clicks
-      const insertImpression = db.prepare(`
-        INSERT INTO impressions (id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id, cost, publisher_revenue, platform_fee, country, device, os, browser, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-      `);
-
-      const insertClick = db.prepare(`
-        INSERT INTO clicks (id, impression_id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id, cost, publisher_revenue, ip, user_agent, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', ?))
-      `);
-
-      const countries = ['US', 'CA', 'GB', 'DE', 'AU', 'IN', 'FR'];
-      const devices = ['desktop', 'mobile', 'tablet'];
-      const oss = ['windows', 'macos', 'android', 'ios'];
-
-      for (let i = 1; i <= 60; i++) {
-        const impId = `imp-seed-${i}`;
-        const offsetMin = `-${Math.floor(Math.random() * 4000)} minutes`;
-        const cost = 0.0024;
-        const pubRev = cost * 0.70;
-        const platFee = cost * 0.30;
-        const country = countries[i % countries.length];
-        const device = devices[i % devices.length];
-        const os = oss[i % oss.length];
-
-        insertImpression.run(
-          impId,
-          'zone-300x250',
-          'camp-01',
-          'cr-01',
-          'pub-01',
-          'adv-02',
-          cost,
-          pubRev,
-          platFee,
-          country,
-          device,
-          os,
-          'Chrome',
-          offsetMin
-        );
-
-        if (i % 5 === 0) {
-          insertClick.run(
-            `clk-seed-${i}`,
-            impId,
-            'zone-300x250',
-            'camp-01',
-            'cr-01',
-            'pub-01',
-            'adv-02',
-            0.35,
-            0.245,
-            `192.168.1.${10 + i}`,
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            offsetMin
-          );
-        }
-      }
+      insertCreative.run('cr-01', 'camp-01', 'CyberGuard 300x250 Shield Banner', 'banner_300x250', 'https://images.unsplash.com/photo-1563986768609-322da13575f3?w=600&auto=format&fit=crop&q=80', 'https://cyberguard.io/special-deal?ref=advortex', 'Protect Your Privacy Online - 82% Off Today', 'Military-grade encryption, ultra-fast speeds, zero logs.', 'approved');
+      insertCreative.run('cr-02', 'camp-01', 'CyberGuard 728x90 Header Banner', 'banner_728x90', 'https://images.unsplash.com/photo-1550751827-4bd374c3f58b?w=900&auto=format&fit=crop&q=80', 'https://cyberguard.io/leaderboard-promo?ref=advortex', 'Secure 10 Devices with 1 Subscription', 'Unlimited bandwidth and global servers in 94 countries.', 'approved');
+      insertCreative.run('cr-03', 'camp-01', 'CyberGuard 160x600 Tower Banner', 'banner_160x600', 'https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=400&auto=format&fit=crop&q=80', 'https://cyberguard.io/skyscraper-promo?ref=advortex', 'Browse Without Limits', 'Bypass Geo-restrictions with Ultra Fast VPN.', 'approved');
+      insertCreative.run('cr-04', 'camp-01', 'CyberGuard Popunder Page', 'popunder', '', 'https://cyberguard.io/landing/vpn-deal?ref=advortex_pop', 'Exclusive Flash Deal: Get 3 Months Free', 'Don’t browse unprotected.', 'approved');
+      insertCreative.run('cr-05', 'camp-02', 'Mythic Heroes 300x250 Battle Banner', 'banner_300x250', 'https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=600&auto=format&fit=crop&q=80', 'https://mythicheroesgame.com/play-now?aff=advortex', 'Play Free In Your Browser - No Download Required', 'Build your army, conquer dragons, and dominate the realm.', 'approved');
+      insertCreative.run('cr-06', 'camp-02', 'Mythic Heroes 728x90 Leaderboard', 'banner_728x90', 'https://images.unsplash.com/photo-1542751371-adc38448a05e?w=900&auto=format&fit=crop&q=80', 'https://mythicheroesgame.com/play-now?aff=advortex', 'Join Over 5,000,000 Online Players Today', 'Claim 50 Free Summons in Epic Fantasy RPG.', 'approved');
+      insertCreative.run('cr-07', 'camp-02', 'Mythic Heroes Native Widget', 'native', 'https://images.unsplash.com/photo-1511512578047-dfb367046420?w=600&auto=format&fit=crop&q=80', 'https://mythicheroesgame.com/native?aff=advortex', 'Gamers are losing their minds over this new RPG fantasy world', 'Free to play directly in your web browser with stunning graphics.', 'approved');
+      insertCreative.run('cr-08', 'camp-03', 'PulseTrade 300x250 Crypto Banner', 'banner_300x250', 'https://images.unsplash.com/photo-1621416894569-0f39ed31d247?w=600&auto=format&fit=crop&q=80', 'https://pulsetrade.io/signup?bonus=advortex100', 'Trade Crypto with 0% Maker Fees', 'Instant deposit, ultra-low latency execution, $100 welcome bonus.', 'approved');
+      insertCreative.run('cr-09', 'camp-03', 'PulseTrade 300x100 Mobile Banner', 'banner_300x100', 'https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=600&auto=format&fit=crop&q=80', 'https://pulsetrade.io/mobile?bonus=advortex100', 'Zero-fee Crypto Trading App', 'Download PulseTrade mobile app today.', 'approved');
     }
 
-    global._adVortexDb = db;
+    global._sqliteDb = db;
   }
 
-  return global._adVortexDb;
+  return global._sqliteDb;
 }
 
-const db = getDatabase();
+// ----------------------------------------------------------------------------
+// SQL Query Adapter & Helper Functions
+// ----------------------------------------------------------------------------
+
+/**
+ * Converts `?` parameter placeholders to `$1, $2, ...` for PostgreSQL queries
+ */
+function convertPlaceholders(sql: string): string {
+  let index = 1;
+  return sql.replace(/\?/g, () => `$${index++}`);
+}
+
+/**
+ * Query multiple rows asynchronously (Works with both Supabase/PostgreSQL & SQLite)
+ */
+export async function query<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+  if (databaseUrl) {
+    const pool = getPostgresPool();
+    const pgSql = convertPlaceholders(sql);
+    const result = await pool.query(pgSql, params);
+    return result.rows as T[];
+  } else {
+    const sqlite = getSqliteDb();
+    return sqlite.prepare(sql).all(...params) as T[];
+  }
+}
+
+/**
+ * Query a single row asynchronously (Works with both Supabase/PostgreSQL & SQLite)
+ */
+export async function queryOne<T = any>(sql: string, params: any[] = []): Promise<T | null> {
+  if (databaseUrl) {
+    const pool = getPostgresPool();
+    const pgSql = convertPlaceholders(sql);
+    const result = await pool.query(pgSql, params);
+    return (result.rows[0] as T) || null;
+  } else {
+    const sqlite = getSqliteDb();
+    const row = sqlite.prepare(sql).get(...params);
+    return (row as T) || null;
+  }
+}
+
+/**
+ * Execute an INSERT/UPDATE/DELETE query asynchronously
+ */
+export async function execute(sql: string, params: any[] = []): Promise<{ rowCount: number }> {
+  if (databaseUrl) {
+    const pool = getPostgresPool();
+    const pgSql = convertPlaceholders(sql);
+    const result = await pool.query(pgSql, params);
+    return { rowCount: result.rowCount || 0 };
+  } else {
+    const sqlite = getSqliteDb();
+    const info = sqlite.prepare(sql).run(...params);
+    return { rowCount: info.changes };
+  }
+}
+
+/**
+ * Legacy synchronous prepare helper for backwards compatibility
+ */
+const db = {
+  prepare: (sql: string) => {
+    const sqlite = getSqliteDb();
+    return sqlite.prepare(sql);
+  },
+  exec: (sql: string) => {
+    const sqlite = getSqliteDb();
+    return sqlite.exec(sql);
+  },
+  isPostgres: Boolean(databaseUrl),
+};
+
 export default db;

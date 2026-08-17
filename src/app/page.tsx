@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import Navbar from '@/components/Navbar';
+import AuthModal from '@/components/AuthModal';
 import AdvertiserDashboard from '@/components/AdvertiserDashboard';
 import PublisherDashboard from '@/components/PublisherDashboard';
 import AdminDashboard from '@/components/AdminDashboard';
@@ -21,12 +22,16 @@ import {
   QrCode,
   Copy,
   Check,
-  ShieldCheck
+  ShieldCheck,
+  UserCheck
 } from 'lucide-react';
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<'advertiser' | 'publisher' | 'admin' | 'playground'>('playground');
   const [walletBalance, setWalletBalance] = useState(450.00);
+  const [currentUser, setCurrentUser] = useState<any | null>(null);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
   const [isTopupOpen, setIsTopupOpen] = useState(false);
   const [depositAmount, setDepositAmount] = useState('100');
   const [paymentMethod, setPaymentMethod] = useState<'card' | 'crypto' | 'sandbox'>('card');
@@ -42,12 +47,34 @@ export default function Home() {
   const [copied, setCopied] = useState(false);
   const [showGuide, setShowGuide] = useState(true);
 
+  // Fetch authenticated session
+  const checkAuthSession = async () => {
+    try {
+      const res = await fetch('/api/auth/me');
+      const data = await res.json();
+      if (data.authenticated && data.user) {
+        setCurrentUser(data.user);
+        setWalletBalance(data.user.balance || 0);
+      }
+    } catch (e) {
+      console.error('Session check failed', e);
+    }
+  };
+
   const refreshWallet = async () => {
     try {
-      const res = await fetch('/api/advertiser?advertiser_id=adv-01');
+      const res = await fetch('/api/auth/me');
       const data = await res.json();
       if (data?.user?.balance !== undefined) {
         setWalletBalance(data.user.balance);
+        setCurrentUser(data.user);
+      } else {
+        // Fallback
+        const advRes = await fetch('/api/advertiser');
+        const advData = await advRes.json();
+        if (advData?.user?.balance !== undefined) {
+          setWalletBalance(advData.user.balance);
+        }
       }
     } catch (e) {
       console.error(e);
@@ -55,8 +82,49 @@ export default function Home() {
   };
 
   useEffect(() => {
-    refreshWallet();
+    checkAuthSession();
   }, []);
+
+  const handleAuthSuccess = (user: any) => {
+    setCurrentUser(user);
+    setWalletBalance(user.balance || 0);
+    if (user.role === 'advertiser') {
+      setActiveTab('advertiser');
+    } else if (user.role === 'publisher') {
+      setActiveTab('publisher');
+    } else if (user.role === 'admin') {
+      setActiveTab('admin');
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      setCurrentUser(null);
+      setWalletBalance(0);
+      setActiveTab('playground');
+    } catch (e) {
+      console.error('Logout error', e);
+    }
+  };
+
+  const handleSwitchDemo = async (role: 'advertiser' | 'publisher' | 'admin') => {
+    try {
+      const res = await fetch('/api/auth/switch-demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role }),
+      });
+      const data = await res.json();
+      if (data.success && data.user) {
+        setCurrentUser(data.user);
+        setWalletBalance(data.user.balance || 0);
+        setActiveTab(role);
+      }
+    } catch (e) {
+      console.error('Demo switch error', e);
+    }
+  };
 
   const handleDepositSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,7 +136,7 @@ export default function Home() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            advertiser_id: 'adv-01',
+            advertiser_id: currentUser?.id || 'adv-01',
             amount: depositAmount,
           })
         });
@@ -90,7 +158,7 @@ export default function Home() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            advertiser_id: 'adv-01',
+            advertiser_id: currentUser?.id || 'adv-01',
             amount: depositAmount,
             currency: cryptoCurrency,
           })
@@ -106,7 +174,7 @@ export default function Home() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             action: 'topup',
-            advertiser_id: 'adv-01',
+            advertiser_id: currentUser?.id || 'adv-01',
             amount: depositAmount,
           })
         });
@@ -134,7 +202,7 @@ export default function Home() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'confirm_deposit',
-          advertiser_id: 'adv-01',
+          advertiser_id: currentUser?.id || 'adv-01',
           amount: depositAmount,
           currency: cryptoCurrency,
         })
@@ -167,6 +235,13 @@ export default function Home() {
           setCryptoInvoice(null);
           setIsTopupOpen(true);
         }}
+        currentUser={currentUser}
+        onOpenAuthModal={(mode) => {
+          setAuthModalMode(mode);
+          setIsAuthModalOpen(true);
+        }}
+        onLogout={handleLogout}
+        onSwitchDemo={handleSwitchDemo}
       />
 
       {/* Visual Role Explainer Banner */}
@@ -309,6 +384,14 @@ export default function Home() {
         </div>
       </footer>
 
+      {/* Auth Modal */}
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        onSuccess={handleAuthSuccess}
+        initialMode={authModalMode}
+      />
+
       {/* Enhanced Multi-Gateway Deposit Modal */}
       {isTopupOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
@@ -348,175 +431,164 @@ export default function Home() {
                       Crypto Deposit Invoice
                     </span>
                     <h4 className="text-xl font-bold text-white">Send exactly ${depositAmount} USD</h4>
-                    <p className="text-xs text-slate-400">Network: {cryptoCurrency.replace('_', ' ')}</p>
+                    <p className="text-xs text-slate-400">{cryptoInvoice.currency} Network</p>
                   </div>
 
-                  <div className="flex flex-col items-center p-4 bg-slate-950 rounded-2xl border border-slate-800 space-y-3">
+                  <div className="flex flex-col items-center justify-center p-4 bg-slate-950 rounded-xl border border-slate-800 space-y-3">
                     <img 
                       src={cryptoInvoice.qr_code_url} 
-                      alt="QR Code" 
-                      className="h-40 w-40 rounded-xl bg-white p-2 border border-slate-700" 
+                      alt="Deposit QR Code" 
+                      className="w-40 h-40 bg-white p-2 rounded-xl"
                     />
-                    <div className="w-full text-center">
-                      <span className="text-[10px] uppercase font-bold text-slate-500 block mb-1">Deposit Address</span>
-                      <div className="flex items-center justify-between p-2 bg-slate-900 rounded-lg border border-slate-800 text-xs font-mono text-emerald-400">
-                        <span className="truncate mr-2">{cryptoInvoice.wallet_address}</span>
+                    <div className="w-full">
+                      <label className="text-[10px] text-slate-500 uppercase font-bold block mb-1">
+                        Deposit Address ({cryptoInvoice.currency}):
+                      </label>
+                      <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-2 rounded-lg">
+                        <span className="text-xs font-mono text-slate-300 truncate flex-1">
+                          {cryptoInvoice.wallet_address}
+                        </span>
                         <button
                           onClick={() => {
                             navigator.clipboard.writeText(cryptoInvoice.wallet_address);
                             setCopied(true);
                             setTimeout(() => setCopied(false), 2000);
                           }}
-                          className="p-1 text-slate-400 hover:text-white flex-shrink-0"
-                          title="Copy address"
+                          className="p-1 text-slate-400 hover:text-white"
+                          title="Copy Address"
                         >
-                          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
                         </button>
                       </div>
                     </div>
                   </div>
 
+                  <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-xs text-amber-200">
+                    Send only {cryptoInvoice.currency} to this address. Credits are deposited after 1 block confirmation.
+                  </div>
+
                   <div className="flex gap-2">
                     <button
+                      type="button"
                       onClick={() => setCryptoInvoice(null)}
-                      className="w-1/2 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 text-slate-300 hover:bg-slate-700 transition"
+                      className="flex-1 py-2.5 rounded-xl border border-slate-800 text-xs font-bold text-slate-400 hover:text-white"
                     >
                       Back
                     </button>
                     <button
+                      type="button"
                       onClick={handleConfirmCrypto}
                       disabled={isProcessing}
-                      className="w-1/2 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-500/25 transition disabled:opacity-50"
+                      className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2.5 rounded-xl transition"
                     >
-                      {isProcessing ? 'Verifying Block...' : 'Confirm Payment'}
+                      {isProcessing ? 'Verifying...' : 'I Have Paid'}
                     </button>
                   </div>
                 </div>
               ) : (
-                /* Standard Deposit Setup */
+                /* Payment Gateway Selection Form */
                 <form onSubmit={handleDepositSubmit} className="space-y-4">
-                  {/* Payment Gateway Picker */}
                   <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">Select Payment Method</label>
-                    <div className="grid grid-cols-3 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('card')}
-                        className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                          paymentMethod === 'card'
-                            ? 'bg-blue-600/20 border-blue-500 text-white'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        <CreditCard className="h-4 w-4 mb-2 text-blue-400" />
-                        <div>
-                          <div className="text-xs font-bold">Credit Card</div>
-                          <div className="text-[10px] text-slate-400">Stripe Gateway</div>
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('crypto')}
-                        className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                          paymentMethod === 'crypto'
-                            ? 'bg-emerald-600/20 border-emerald-500 text-white'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        <QrCode className="h-4 w-4 mb-2 text-emerald-400" />
-                        <div>
-                          <div className="text-xs font-bold">Crypto</div>
-                          <div className="text-[10px] text-slate-400">USDT / BTC / ETH</div>
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('sandbox')}
-                        className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                          paymentMethod === 'sandbox'
-                            ? 'bg-amber-600/20 border-amber-500 text-white'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        <Zap className="h-4 w-4 mb-2 text-amber-400" />
-                        <div>
-                          <div className="text-xs font-bold">Test Sandbox</div>
-                          <div className="text-[10px] text-slate-400">Instant Mock</div>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Crypto currency selection if crypto selected */}
-                  {paymentMethod === 'crypto' && (
-                    <div className="animate-fadeIn">
-                      <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Crypto Asset & Network</label>
-                      <select
-                        value={cryptoCurrency}
-                        onChange={e => setCryptoCurrency(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-emerald-500"
-                      >
-                        <option value="USDT_TRC20">USDT (TRC-20 Tron) - Zero Fees</option>
-                        <option value="USDT_ERC20">USDT (ERC-20 Ethereum)</option>
-                        <option value="BTC">Bitcoin (BTC)</option>
-                        <option value="ETH">Ethereum (ETH)</option>
-                      </select>
-                    </div>
-                  )}
-
-                  {/* Amount Presets */}
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">Deposit Amount ($)</label>
+                    <label className="text-xs font-semibold text-slate-300 block mb-2">Select Amount</label>
                     <div className="grid grid-cols-4 gap-2 mb-3">
                       {['50', '100', '250', '500'].map((amt) => (
                         <button
                           key={amt}
                           type="button"
                           onClick={() => setDepositAmount(amt)}
-                          className={`py-2 rounded-xl text-xs font-bold border transition ${
-                            depositAmount === amt
-                              ? 'bg-emerald-600 text-white border-emerald-500'
-                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                          className={`py-2 text-xs font-bold rounded-xl border transition-all ${
+                            depositAmount === amt 
+                              ? 'border-orange-500 bg-orange-500/10 text-orange-400 ring-2 ring-orange-500/20' 
+                              : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-white'
                           }`}
                         >
                           ${amt}
                         </button>
                       ))}
                     </div>
-
                     <div className="relative">
-                      <span className="absolute left-3.5 top-2.5 text-slate-400 text-sm font-bold">$</span>
+                      <DollarSign className="h-4 w-4 text-slate-500 absolute left-3 top-3" />
                       <input
                         type="number"
                         min="10"
-                        step="5"
-                        required
                         value={depositAmount}
-                        onChange={e => setDepositAmount(e.target.value)}
-                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3.5 py-2.5 text-white text-sm focus:outline-none focus:border-emerald-500"
-                        placeholder="Custom Amount"
+                        onChange={(e) => setDepositAmount(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl py-2.5 pl-9 pr-4 text-sm text-white focus:outline-none focus:border-orange-500"
+                        placeholder="Custom amount"
                       />
                     </div>
                   </div>
 
-                  <div className="pt-2 flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setIsTopupOpen(false)}
-                      className="px-4 py-2 text-sm text-slate-400 hover:text-white font-semibold"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isProcessing}
-                      className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2 rounded-xl text-sm font-bold shadow-lg shadow-emerald-500/25 transition disabled:opacity-50"
-                    >
-                      {isProcessing ? 'Connecting...' : `Proceed with $${depositAmount}`}
-                    </button>
+                  <div>
+                    <label className="text-xs font-semibold text-slate-300 block mb-2">Payment Method</label>
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('card')}
+                        className={`p-3 rounded-xl border text-center transition-all ${
+                          paymentMethod === 'card'
+                            ? 'border-blue-500 bg-blue-500/10 text-white ring-2 ring-blue-500/30'
+                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <CreditCard className="h-4 w-4 mx-auto mb-1 text-blue-400" />
+                        <div className="text-xs font-bold">Credit Card</div>
+                        <div className="text-[10px] text-slate-500">Stripe Checkout</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('crypto')}
+                        className={`p-3 rounded-xl border text-center transition-all ${
+                          paymentMethod === 'crypto'
+                            ? 'border-emerald-500 bg-emerald-500/10 text-white ring-2 ring-emerald-500/30'
+                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <QrCode className="h-4 w-4 mx-auto mb-1 text-emerald-400" />
+                        <div className="text-xs font-bold">USDT / Crypto</div>
+                        <div className="text-[10px] text-slate-500">TRC-20 & BTC</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('sandbox')}
+                        className={`p-3 rounded-xl border text-center transition-all ${
+                          paymentMethod === 'sandbox'
+                            ? 'border-amber-500 bg-amber-500/10 text-white ring-2 ring-amber-500/30'
+                            : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <Zap className="h-4 w-4 mx-auto mb-1 text-amber-400" />
+                        <div className="text-xs font-bold">Instant Sandbox</div>
+                        <div className="text-[10px] text-slate-500">Free Test Top-Up</div>
+                      </button>
+                    </div>
                   </div>
+
+                  {paymentMethod === 'crypto' && (
+                    <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+                      <label className="text-[11px] text-slate-400 font-semibold block">Select Currency:</label>
+                      <select 
+                        value={cryptoCurrency} 
+                        onChange={(e) => setCryptoCurrency(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-xs text-white focus:outline-none"
+                      >
+                        <option value="USDT_TRC20">USDT (TRC-20) - Instant Low Fee</option>
+                        <option value="USDT_ERC20">USDT (ERC-20)</option>
+                        <option value="BTC">Bitcoin (BTC)</option>
+                        <option value="ETH">Ethereum (ETH)</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isProcessing}
+                    className="w-full bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold py-3 px-4 rounded-xl shadow-lg shadow-emerald-600/20 transition flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {isProcessing ? 'Processing...' : `Proceed with $${depositAmount} Deposit`}
+                  </button>
                 </form>
               )}
             </div>

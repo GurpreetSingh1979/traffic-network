@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import db from '@/lib/db';
+import { query, queryOne, execute } from '@/lib/db';
 import crypto from 'crypto';
 
 export const dynamic = 'force-dynamic';
@@ -53,18 +53,18 @@ export async function GET(req: NextRequest) {
     }
 
     // 1. Fetch zone details
-    const zone = db.prepare(`
+    const zone = await queryOne<ZoneRow>(`
       SELECT z.*, w.category FROM zones z 
       LEFT JOIN websites w ON z.website_id = w.id 
       WHERE z.id = ? AND z.status = 'active'
-    `).get(zoneId) as ZoneRow | undefined;
+    `, [zoneId]);
 
     if (!zone) {
       return NextResponse.json({ error: 'Ad Zone not found or inactive' }, { status: 404 });
     }
 
     // 2. Fetch eligible active campaigns with approved creatives matching format and advertiser with sufficient balance
-    const query = `
+    const candidates = await query<CampaignRow>(`
       SELECT 
         c.id, c.advertiser_id, c.name, c.pricing_model, c.bid_amount, 
         c.daily_budget, c.total_budget, c.spent, c.status,
@@ -80,12 +80,9 @@ export async function GET(req: NextRequest) {
         AND cr.format = ?
         AND u.balance > 0.05
         AND c.spent < c.total_budget
-    `;
-
-    const candidates = db.prepare(query).all(zone.format) as CampaignRow[];
+    `, [zone.format]);
 
     if (candidates.length === 0) {
-      // Fallback empty ad / house ad placeholder
       return NextResponse.json({
         found: false,
         message: 'No matching bids for this zone and format',
@@ -101,33 +98,27 @@ export async function GET(req: NextRequest) {
     const matchingCandidates = candidates.filter((camp) => {
       // Geo check
       try {
-        const countries: string[] = JSON.parse(camp.target_countries || '["ALL"]');
-        if (!countries.includes('ALL') && !countries.includes(mockCountry.toUpperCase())) {
+        const countries: string[] = typeof camp.target_countries === 'string' ? JSON.parse(camp.target_countries) : camp.target_countries;
+        if (countries && !countries.includes('ALL') && !countries.includes(mockCountry.toUpperCase())) {
           return false;
         }
-      } catch (e) {
-        // pass
-      }
+      } catch (e) {}
 
       // Device check
       try {
-        const devices: string[] = JSON.parse(camp.target_devices || '["all"]');
-        if (!devices.includes('all') && !devices.includes(mockDevice.toLowerCase())) {
+        const devices: string[] = typeof camp.target_devices === 'string' ? JSON.parse(camp.target_devices) : camp.target_devices;
+        if (devices && !devices.includes('all') && !devices.includes(mockDevice.toLowerCase())) {
           return false;
         }
-      } catch (e) {
-        // pass
-      }
+      } catch (e) {}
 
       // OS check
       try {
-        const oss: string[] = JSON.parse(camp.target_os || '["all"]');
-        if (!oss.includes('all') && !oss.includes(mockOs.toLowerCase())) {
+        const oss: string[] = typeof camp.target_os === 'string' ? JSON.parse(camp.target_os) : camp.target_os;
+        if (oss && !oss.includes('all') && !oss.includes(mockOs.toLowerCase())) {
           return false;
         }
-      } catch (e) {
-        // pass
-      }
+      } catch (e) {}
 
       return true;
     });
@@ -141,27 +132,29 @@ export async function GET(req: NextRequest) {
     }
 
     // 4. Real-time Auction (Calculate eCPM)
-    // For CPM: eCPM = bid_amount
-    // For CPC: eCPM = (bid_amount * estimated_CTR * 1000) (using 1.8% estimated CTR)
+    const floorPrice = Number(zone.floor_price || 0.10);
+    const revShare = Number(zone.rev_share || 0.70);
+
     const scoredCandidates = matchingCandidates.map((camp) => {
       let ecpm = 0;
+      const bid = Number(camp.bid_amount || 1.0);
       if (camp.pricing_model === 'CPM') {
-        ecpm = camp.bid_amount;
+        ecpm = bid;
       } else {
         const estimatedCTR = 0.02; // 2% benchmark CTR
-        ecpm = camp.bid_amount * estimatedCTR * 1000;
+        ecpm = bid * estimatedCTR * 1000;
       }
-      return { ...camp, ecpm };
+      return { ...camp, bid_amount: bid, ecpm };
     });
 
     // Filter by zone floor price
-    const eligibleBids = scoredCandidates.filter((c) => c.ecpm >= zone.floor_price);
+    const eligibleBids = scoredCandidates.filter((c) => c.ecpm >= floorPrice);
 
     if (eligibleBids.length === 0) {
       return NextResponse.json({
         found: false,
         message: 'All bids were below zone floor price',
-        floor_price: zone.floor_price
+        floor_price: floorPrice
       });
     }
 
@@ -177,22 +170,22 @@ export async function GET(req: NextRequest) {
 
     if (winningCampaign.pricing_model === 'CPM') {
       impCost = winningCampaign.bid_amount / 1000; // e.g. $2.50 / 1000 = $0.0025
-      pubRevenue = impCost * zone.rev_share;
+      pubRevenue = impCost * revShare;
       platFee = impCost - pubRevenue;
 
-      // Update balances atomically
-      db.prepare('UPDATE users SET balance = MAX(0, balance - ?) WHERE id = ?').run(impCost, winningCampaign.advertiser_id);
-      db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(pubRevenue, zone.publisher_id);
-      db.prepare('UPDATE campaigns SET spent = spent + ? WHERE id = ?').run(impCost, winningCampaign.id);
+      // Update balances
+      await execute('UPDATE users SET balance = CASE WHEN balance >= ? THEN balance - ? ELSE 0 END WHERE id = ?', [impCost, impCost, winningCampaign.advertiser_id]);
+      await execute('UPDATE users SET balance = balance + ? WHERE id = ?', [pubRevenue, zone.publisher_id]);
+      await execute('UPDATE campaigns SET spent = spent + ? WHERE id = ?', [impCost, winningCampaign.id]);
     }
 
     // Insert impression log
-    db.prepare(`
+    await execute(`
       INSERT INTO impressions (
         id, zone_id, campaign_id, creative_id, publisher_id, advertiser_id, 
         cost, publisher_revenue, platform_fee, country, device, os, browser
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       impId,
       zone.id,
       winningCampaign.id,
@@ -206,10 +199,10 @@ export async function GET(req: NextRequest) {
       mockDevice,
       mockOs,
       'Chrome'
-    );
+    ]);
 
     // 6. Generate secure click redirect URL
-    const host = req.headers.get('host') || 'localhost:3000';
+    const host = req.headers.get('host') || 'localhost:4000';
     const protocol = host.includes('localhost') ? 'http' : 'https';
     const clickUrl = `${protocol}://${host}/api/click?imp_id=${impId}&zone_id=${zone.id}&camp_id=${winningCampaign.id}&cr_id=${winningCampaign.creative_id}`;
 

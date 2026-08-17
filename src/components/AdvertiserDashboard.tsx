@@ -122,7 +122,7 @@ export default function AdvertiserDashboard({ onRefreshWallet }: AdvertiserProps
   const fetchData = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/advertiser?advertiser_id=adv-01');
+      const res = await fetch('/api/advertiser');
       const json = await res.json();
       setData(json);
     } catch (e) {
@@ -172,7 +172,6 @@ export default function AdvertiserDashboard({ onRefreshWallet }: AdvertiserProps
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          advertiser_id: 'adv-01',
           name: formData.name || 'New Campaign',
           pricing_model: formData.pricing_model,
           bid_amount: formData.bid_amount,
